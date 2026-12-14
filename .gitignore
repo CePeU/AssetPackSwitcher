@@ -1,3 +1,4 @@
 # Ignore directories
 TechDoku/
 AssetPAckerDocs/.obsidian
+dist/
