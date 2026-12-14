@@ -26,7 +26,18 @@ var pack_to_dropdown = null
 var pack_asset_catalog = {}
 var pack_scope_dropdown = null
 var pack_result_entries = []
-var pack_selected_result_index = -1
+var pack_result_rows = []
+var pack_result_filter = null
+var pack_result_filter_status = null
+var pack_delete_dialog = null
+var pack_pending_delete = {}
+var pack_delete_in_progress = false
+var pack_move_dialog = null
+var pack_move_destination = null
+var pack_move_summary = null
+var pack_pending_move = {}
+var pack_text = {}
+var pack_result_anchor = -1
 var pack_found_ids = []
 var pack_scope_all_levels = false
 var pack_focus_pixel_spinbox = null
@@ -1171,6 +1182,13 @@ func get_pack_levels(all_levels: bool = false) -> Array:
 
 	return [current]
 
+func get_wall_portals(wall) -> Array:
+	var portals = []
+	for child in wall.get_children():
+		if child.has_method("IsWallPointWithin") and not child.is_queued_for_deletion():
+			portals.append(child)
+	return portals
+
 # Return all map nodes which can carry a texture resource path for one level.
 func get_map_texture_nodes_for_level(level) -> Array:
 	var nodes = []
@@ -1202,8 +1220,10 @@ func get_map_texture_nodes_for_level(level) -> Array:
 	# Walls
 	if level.Walls != null:
 		for node in level.Walls.get_children():
-			if node != null:
+			if node != null and not node.is_queued_for_deletion():
 				nodes.append([node, "walls"])
+				for portal in get_wall_portals(node):
+					nodes.append([portal, "portals"])
 
 	# Portals
 	if level.Portals != null:
@@ -1228,6 +1248,8 @@ func get_pack_map_entries(pack_id: String, all_levels: bool = false) -> Array:
 			continue
 		for item in get_map_texture_nodes_for_level(level):
 			var node = item[0]
+			if node.is_queued_for_deletion():
+				continue
 			var type = item[1]
 			var texture = get_asset_texture(node, type)
 			if texture == null:
@@ -1584,7 +1606,7 @@ func clear_all_current_level_visual_selection():
 	var select_tool = Global.Editor.Tools["SelectTool"]
 	if select_tool != null:
 		select_tool.DeselectAll()
-		if select_tool.has_method("ClearTransformSelection"):
+		if Global.Editor.ActiveToolName == "SelectTool" and select_tool.has_method("ClearTransformSelection"):
 			select_tool.ClearTransformSelection()
 
 	for item in get_map_texture_nodes_for_level(current):
@@ -1601,7 +1623,7 @@ func clear_all_pack_visual_state():
 	var select_tool = Global.Editor.Tools["SelectTool"]
 	if select_tool != null:
 		select_tool.DeselectAll()
-		if select_tool.has_method("ClearTransformSelection"):
+		if Global.Editor.ActiveToolName == "SelectTool" and select_tool.has_method("ClearTransformSelection"):
 			select_tool.ClearTransformSelection()
 
 	for level in get_pack_levels(true):
@@ -1615,6 +1637,10 @@ func clear_all_pack_visual_state():
 
 func clear_pack_highlights():
 	clear_all_pack_visual_state()
+	pack_result_anchor = -1
+	pack_selected_single_entry = null
+	if pack_result_list != null:
+		pack_result_list.unselect_all()
 
 # Find & Highlight must be a PURE HIGHLIGHT operation.
 #
@@ -1653,20 +1679,54 @@ func set_pack_status(text: String):
 		pack_status_label.text = text
 
 func clear_pack_result_list():
+	pack_result_rows.clear()
+	rebuild_pack_result_list("")
+
+func rebuild_pack_result_list(query: String):
 	pack_result_entries.clear()
 	pack_result_cycle_indices.clear()
-	pack_selected_result_index = -1
+	pack_result_anchor = -1
 	pack_selected_single_entry = null
-	if pack_result_list != null:
-		pack_result_list.clear()
-
-func add_pack_result_entry(text: String, tooltip: String, entry_group: Array):
 	if pack_result_list == null:
 		return
-	var index = pack_result_list.get_item_count()
-	pack_result_list.add_item(text)
-	pack_result_list.set_item_tooltip(index, tooltip)
-	pack_result_entries.append(entry_group)
+	pack_result_list.clear()
+	query = query.strip_edges()
+	for row in pack_result_rows:
+		if query != "" and row["name"].findn(query) == -1 and row["filename"].findn(query) == -1:
+			continue
+		var group = row["group"]
+		var first = group[0]
+		var index = pack_result_list.get_item_count()
+		pack_result_list.add_item("%s[%s] x%d  %s" % [row["prefix"], first["type"], group.size(), first["relative_path"]])
+		pack_result_list.set_item_tooltip(index, row["tooltip"])
+		pack_result_entries.append(group)
+	pack_result_filter_status.visible = query != ""
+	if query != "":
+		pack_result_filter_status.text = pack_text["filter_count"] % [pack_result_entries.size(), pack_result_rows.size()]
+
+func on_pack_result_filter_changed(query: String):
+	var selected_keys = {}
+	for index in pack_result_list.get_selected_items():
+		selected_keys[get_pack_entry_key(pack_result_entries[index][0])] = true
+	rebuild_pack_result_list(query)
+	for index in range(pack_result_entries.size()):
+		if selected_keys.has(get_pack_entry_key(pack_result_entries[index][0])):
+			pack_result_list.select(index, false)
+			pack_result_anchor = index
+	if not selected_keys.empty():
+		refresh_pack_selection_highlights()
+
+func add_pack_result_entry(prefix: String, tooltip: String, entry_group: Array):
+	var first = entry_group[0]
+	var texture = get_asset_texture(first["node"], first["type"])
+	if first["type"] == "terrain":
+		texture = first["node"].textures[first["index"]]
+	var filename = first["path"].get_file().get_basename()
+	var asset_name = Script.GetAssetDisplayName(texture) if texture != null else filename
+	pack_result_rows.append({
+		"prefix": prefix, "tooltip": tooltip, "group": entry_group,
+		"name": asset_name, "filename": filename
+	})
 
 
 func get_pack_focus_pixels() -> float:
@@ -1924,76 +1984,76 @@ func get_current_level_entries_for_result(index: int) -> Array:
 		result.append(entry)
 	return result
 
-# Single-click inspection cycles through instances belonging to the result entry.
-# Only the current level is considered, even when the search scope is All Levels.
-func on_pack_result_item_selected(index: int):
-	# This handler is connected to ItemList.item_selected. After processing the
-	# click we immediately clear the ItemList's own row-selection state. This is
-	# intentional: it makes the next click on the SAME row emit item_selected
-	# again, allowing the instance cycle to work reliably in Godot 3.
-	if index < 0 or index >= pack_result_entries.size():
+func on_pack_result_input(event: InputEvent):
+	if not event is InputEventMouseButton or event.button_index != BUTTON_LEFT or not event.pressed:
+		return
+	pack_result_list.accept_event()
+	var index = pack_result_list.get_item_at_position(event.position, true)
+	if index < 0:
+		if not event.shift and not event.control:
+			clear_pack_highlights()
 		return
 
+	pack_result_list.grab_focus()
+	pack_result_list.set_current(index)
+	if event.shift or event.control:
+		var first = pack_result_anchor if event.shift and pack_result_anchor >= 0 else index
+		var select_range = not pack_result_list.is_selected(index)
+		for row in range(min(first, index), max(first, index) + 1):
+			if select_range:
+				pack_result_list.select(row, false)
+			else:
+				pack_result_list.unselect(row)
+		if not event.shift or pack_result_anchor < 0:
+			pack_result_anchor = index
+		refresh_pack_selection_highlights()
+		return
+
+	pack_result_anchor = index
+	pack_result_list.select(index)
+	if event.doubleclick:
+		activate_pack_result_entry(index)
+	else:
+		focus_pack_result_instance(index)
+
+func on_pack_result_multi_selected(index: int, _selected: bool):
+	pack_result_anchor = index
+	refresh_pack_selection_highlights()
+
+func refresh_pack_selection_highlights():
+	clear_all_pack_visual_state()
+	pack_selected_single_entry = null
+	for index in pack_result_list.get_selected_items():
+		for entry in get_current_level_entries_for_result(index):
+			highlight_pack_node(entry["node"])
+
+# Repeated plain clicks cycle through the result's instances on the current level.
+func focus_pack_result_instance(index: int):
+	clear_all_pack_visual_state()
+	pack_selected_single_entry = null
 	var entries = get_current_level_entries_for_result(index)
-	if entries.size() == 0:
-		clear_all_pack_visual_state()
-		pack_selected_result_index = index
-		pack_selected_single_entry = null
-		if pack_result_list != null and index < pack_result_list.get_item_count():
-			pack_result_list.unselect(index)
+	if entries.empty():
 		set_pack_status("No instance of this asset exists on the current level.")
 		return
 
-	# Remove the previous inspection state first. Find & Highlight will be
-	# reapplied below as yellow highlights, and only the current instance becomes
-	# visually selected blue.
-	clear_all_pack_visual_state()
-	pack_selected_result_index = index
-
-	var cursor = int(pack_result_cycle_indices.get(index, 0))
-	if cursor >= entries.size():
-		cursor = 0
+	var cursor = int(pack_result_cycle_indices.get(index, 0)) % entries.size()
 	var selected_entry = entries[cursor]
 	pack_result_cycle_indices[index] = (cursor + 1) % entries.size()
 	pack_selected_single_entry = selected_entry
-
-	# Keep the complete result group yellow. The selected instance receives the
-	# additional blue visual Select state. No SelectTool.SelectThing() is called.
 	for entry in entries:
-		var entry_node = entry["node"]
-		if entry_node == null or not is_instance_valid(entry_node):
-			continue
-		highlight_pack_node(entry_node, entry_node == selected_entry["node"])
+		highlight_pack_node(entry["node"], entry["node"] == selected_entry["node"])
 
-	# Focus ONLY the selected instance. The group is never used for the camera
-	# calculation, so stacks/groups cannot cause excessive zoom-out.
 	focus_camera_on_nodes([selected_entry["node"]])
-
-	# Remove the ItemList's own selection highlight. The blue state visible on the
-	# map is supplied by the asset node itself, not by the result list.
-	if pack_result_list != null and index < pack_result_list.get_item_count():
-		pack_result_list.unselect(index)
-
 	set_pack_status("Showing instance %d of %d on the current level." % [cursor + 1, entries.size()])
-
-
-# Kept for compatibility with any older connection that still calls the former
-# three-argument item_clicked handler.
-func on_pack_result_item_clicked(index: int, _position: Vector2, mouse_button_index: int):
-	if mouse_button_index == BUTTON_LEFT:
-		on_pack_result_item_selected(index)
-
-# Compatibility wrapper for any older signal connection.
-func select_pack_result_entry(index: int):
-	on_pack_result_item_clicked(index, Vector2.ZERO, BUTTON_LEFT)
 
 # Double-clicking a result switches to the Select Tool and creates the same real
 # transform selection as a manual selection. If the scan scope is All Levels,
 # ONLY instances on the currently displayed level are considered.
 func activate_pack_result_entry(index: int):
-	if index < 0 or index >= pack_result_entries.size():
+	if index < 0 or index >= pack_result_entries.size() or not pack_result_list.is_selected(index):
 		return
 
+	pack_selected_single_entry = null
 	clear_all_current_level_visual_selection()
 
 	var select_tool = Global.Editor.Tools["SelectTool"]
@@ -2006,17 +2066,18 @@ func activate_pack_result_entry(index: int):
 
 	# Quickswitch can itself touch the selection state, so give Dungeondraft a
 	# frame to finish switching before creating the real SelectTool selection.
-	call_deferred("finish_pack_select_tool_activation", index)
+	call_deferred("finish_pack_select_tool_activation", index, get_pack_entry_key(pack_result_entries[index][0]))
 
-func finish_pack_select_tool_activation(index: int):
+func finish_pack_select_tool_activation(index: int, asset_key: String):
 	if index < 0 or index >= pack_result_entries.size():
+		return
+	if get_pack_entry_key(pack_result_entries[index][0]) != asset_key:
 		return
 	var nodes = select_pack_result_with_select_tool(index)
 	pack_highlighted_nodes.clear()
 	for node in nodes:
 		if not node in pack_highlighted_nodes:
 			pack_highlighted_nodes.append(node)
-	pack_selected_result_index = index
 	set_pack_status("Select Tool active: %d instance(s) selected on the current level." % nodes.size())
 
 # Find all instances of the selected PackID and visibly select/highlight them.
@@ -2048,7 +2109,6 @@ func inspect_pack():
 	for key in keys:
 		var group = unique_assets[key]
 		var first = group[0]
-		var current_level_count = 0
 		for entry in group:
 			if entry["type"] == "terrain":
 				continue
@@ -2067,14 +2127,14 @@ func inspect_pack():
 				if entry["level"] == Global.World.GetCurrentLevel():
 					highlight_pack_node(entry["node"])
 					visible_instances += 1
-					current_level_count += 1
 
 		add_pack_result_entry(
-			"[%s] x%d  %s" % [first["type"], group.size(), first["relative_path"]],
+			"",
 			first["path"],
 			group
 		)
 
+	rebuild_pack_result_list(pack_result_filter.text)
 	set_pack_status("Pack %s: %d instances, %d unique assets. %d visible instances selected on current level." % [pack_id, entries.size(), unique_assets.size(), visible_instances])
 
 func deduplicate_swap_data(data: Dictionary) -> Dictionary:
@@ -2150,30 +2210,24 @@ func add_pack_entries_to_current_swap_list(groups: Array) -> int:
 	return added_count
 
 func add_pack_swap_entry():
-	# Add exactly the currently selected result entry. Keep this separate from
-	# Add all to Swap so a single texture/asset can be added independently.
-	var index = pack_selected_result_index
 	var selected = pack_result_list.get_selected_items()
-	if selected.size() > 0:
-		index = selected[0]
-
-	if index < 0 or index >= pack_result_entries.size():
-		set_pack_status("Select exactly one asset in the result list first, then press Add Swap.")
+	if selected.size() == 0:
+		set_pack_status(pack_text["swap_select"])
 		return
 
-	var selected_type = ui_config["core"]["asset_type_button"].get_item_metadata(ui_config["core"]["asset_type_button"].selected)
-	var selected_group = pack_result_entries[index]
-	if selected_group.size() == 0 or str(selected_group[0]["type"]) != str(selected_type):
-		set_pack_status("Add Swap only accepts results of the currently selected Asset Type (%s)." % selected_type)
+	var type_button = ui_config["core"]["asset_type_button"]
+	var selected_type = type_button.get_item_metadata(type_button.selected)
+	var groups = []
+	for index in selected:
+		var group = pack_result_entries[index]
+		if group[0]["type"] == selected_type:
+			groups.append([pack_selected_single_entry] if selected.size() == 1 and pack_selected_single_entry != null else group)
+	if groups.empty():
+		set_pack_status(pack_text["swap_type"] % selected_type)
 		return
 
-	# Add Swap operates on the individual instance currently shown by a single
-	# click. This allows a stack of identical assets to be inspected and added
-	# one at a time. If no individual instance was selected, fall back to the
-	# complete result entry for backwards compatibility.
-	var add_group = [pack_selected_single_entry] if pack_selected_single_entry != null and pack_selected_result_index == index else [selected_group[0]]
-	var added = add_pack_entries_to_current_swap_list([add_group])
-	set_pack_status("Added %d selected asset to the current Swap List." % added)
+	var added = add_pack_entries_to_current_swap_list(groups)
+	set_pack_status(pack_text["swap_added"] % added)
 
 func add_all_pack_results_to_swap():
 	if pack_result_entries.size() == 0:
@@ -2197,6 +2251,290 @@ func add_all_pack_results_to_swap():
 
 	var added = add_pack_entries_to_current_swap_list(filtered_groups)
 	set_pack_status("Added %d unique %s asset(s) from the current PackID result to the current Swap List." % [added, selected_type])
+
+func get_pack_objects_to_move(source, paths: Dictionary) -> Array:
+	var objects = []
+	for node in source.Objects.get_children():
+		if node.is_queued_for_deletion() or (node.has_meta("preview") and node.get_meta("preview")):
+			continue
+		var texture = node.Texture
+		if texture != null and paths.has(texture.resource_path) and node.has_meta("node_id"):
+			objects.append(node)
+	return objects
+
+func can_move_pack_prefabs(objects: Array, object_ids: Dictionary) -> bool:
+	var checked = {}
+	for node in objects:
+		if not node.has_meta("prefab_id"):
+			continue
+		var group = node.get_meta("prefab_id")
+		if checked.has(group):
+			continue
+		checked[group] = true
+		for member in node.get_tree().get_nodes_in_group(group):
+			if not member.has_meta("node_id") or not object_ids.has(member.get_meta("node_id")):
+				return false
+	return true
+
+func request_pack_result_move():
+	pack_pending_move.clear()
+	var selected = pack_result_list.get_selected_items()
+	if selected.size() == 0:
+		set_pack_status(pack_text["move_select"])
+		return
+
+	var paths = {}
+	for index in selected:
+		var result = pack_result_entries[index][0]
+		if result["type"] != "objects":
+			set_pack_status(pack_text["move_objects_only"])
+			return
+		paths[result["path"]] = true
+
+	var source = Global.World.GetCurrentLevel()
+	var objects = get_pack_objects_to_move(source, paths)
+	if objects.empty():
+		set_pack_status(pack_text["move_no_instances"])
+		return
+
+	var object_ids = {}
+	for node in objects:
+		object_ids[node.get_meta("node_id")] = true
+	# Keep prefabs intact so Select Tool groups do not span multiple levels.
+	if not can_move_pack_prefabs(objects, object_ids):
+		set_pack_status(pack_text["move_prefab"])
+		return
+
+	pack_move_destination.clear()
+	for level in get_pack_levels(true):
+		if level != source:
+			pack_move_destination.add_item(str(level.Label), level.ID)
+	if pack_move_destination.get_item_count() == 0:
+		set_pack_status(pack_text["move_no_destination"])
+		return
+
+	pack_pending_move = {"source": source, "paths": paths, "ids": object_ids}
+	pack_move_summary.text = pack_text["move_summary"] % [objects.size(), source.Label]
+	pack_move_dialog.popup_centered()
+	pack_move_dialog.get_cancel().grab_focus()
+
+func confirm_pack_result_move():
+	var pending = pack_pending_move
+	pack_pending_move = {}
+	if pending.empty() or pack_move_destination.selected < 0:
+		return
+
+	var world = Global.World
+	var source = world.GetCurrentLevel()
+	var destination_id = pack_move_destination.get_selected_id()
+	var destination = world.GetLevelByID(destination_id)
+	if source != pending["source"] or not is_instance_valid(destination) or source == destination:
+		set_pack_status(pack_text["move_failed"])
+		return
+
+	var objects = get_pack_objects_to_move(source, pending["paths"])
+	if objects.size() != pending["ids"].size():
+		set_pack_status(pack_text["move_failed"])
+		return
+
+	var record = PackObjectMove.new()
+	record.world = world
+	record.editor = Global.Editor
+	record.source = source
+	record.destination = destination
+	record.mod = weakref(self)
+	var index = destination.Objects.get_child_count()
+	for node in objects:
+		var id = node.get_meta("node_id")
+		if not pending["ids"].has(id):
+			set_pack_status(pack_text["move_failed"])
+			return
+		record.objects.append({"id": id, "source_index": node.get_index(), "destination_index": index})
+		index += 1
+
+	if not can_move_pack_prefabs(objects, pending["ids"]):
+		set_pack_status(pack_text["move_prefab"])
+		return
+
+	clear_all_pack_visual_state()
+	if not record.move(source, destination, "destination_index"):
+		set_pack_status(pack_text["move_failed"])
+		return
+	Global.Editor.History.CreateCustomRecord(record)
+	inspect_pack()
+	set_pack_status(pack_text["move_done"] % [objects.size(), destination.Label])
+
+func get_pack_delete_plan(results: Array) -> Dictionary:
+	var levels = get_pack_levels(true)
+	var select_tool = Global.Editor.Tools["SelectTool"]
+	if select_tool == null:
+		return {}
+	var keys = {}
+	var packs = {}
+	for result in results:
+		keys[get_pack_entry_key(result)] = true
+		packs[get_pack_id_from_path(result["path"])] = true
+
+	var found = {}
+	var entries = []
+	var attached = {}
+	var plan = {"levels": {}, "wall_portals": {}, "ids": [], "attached_ids": [], "nodes": []}
+	for pack_id in packs:
+		for entry in get_pack_map_entries(pack_id, true):
+			var key = get_pack_entry_key(entry)
+			if not keys.has(key):
+				continue
+			var node = entry["node"]
+			# Dungeondraft's Select Tool cannot delete generated cave walls.
+			if select_tool.GetSelectableType(node) == 0 or (entry["type"] == "walls" and node.Type == 2):
+				return {}
+			found[key] = true
+			entries.append(entry)
+			plan["nodes"].append(node)
+			plan["ids"].append(node.get_instance_id())
+			if entry["type"] == "walls":
+				var portals = get_wall_portals(node)
+				if not portals.empty():
+					var level_index = levels.find(entry["level"])
+					if not plan["wall_portals"].has(level_index):
+						plan["wall_portals"][level_index] = []
+					for portal in portals:
+						attached[portal.get_instance_id()] = true
+						plan["wall_portals"][level_index].append(portal)
+	if found.size() != keys.size():
+		return plan
+
+	for entry in entries:
+		var node = entry["node"]
+		# Attached portals are recorded before their walls so undo can restore the walls first.
+		if attached.has(node.get_instance_id()):
+			continue
+		var level_index = levels.find(entry["level"])
+		if not plan["levels"].has(level_index):
+			plan["levels"][level_index] = []
+		plan["levels"][level_index].append(node)
+	for id in plan["ids"]:
+		attached.erase(id)
+	plan["attached_ids"] = attached.keys()
+	plan["ids"].sort()
+	plan["attached_ids"].sort()
+	return plan
+
+func request_pack_result_delete():
+	if pack_delete_in_progress:
+		return
+	pack_pending_delete.clear()
+	var selected = pack_result_list.get_selected_items()
+	if selected.size() == 0:
+		set_pack_status(pack_text["delete_select"])
+		return
+
+	var results = []
+	for index in selected:
+		var entry = pack_result_entries[index][0]
+		if entry["type"] == "terrain":
+			set_pack_status(pack_text["delete_terrain"])
+			return
+		results.append(entry)
+
+	var plan = get_pack_delete_plan(results)
+	if plan.empty():
+		set_pack_status(pack_text["delete_unsupported"])
+		return
+	if plan["levels"].empty():
+		set_pack_status(pack_text["delete_changed"])
+		return
+
+	pack_pending_delete = {
+		"world": Global.World, "results": results,
+		"ids": plan["ids"], "attached_ids": plan["attached_ids"]
+	}
+	if results.size() == 1:
+		pack_delete_dialog.dialog_text = pack_text["delete_confirm"] % [
+			results[0]["relative_path"], plan["ids"].size(), plan["levels"].size()
+		]
+	else:
+		pack_delete_dialog.dialog_text = pack_text["delete_confirm_multi"] % [
+			plan["ids"].size(), results.size(), plan["levels"].size()
+		]
+	if not plan["attached_ids"].empty():
+		pack_delete_dialog.dialog_text += "\n" + pack_text["delete_wall_portals"] % plan["attached_ids"].size()
+	pack_delete_dialog.popup_centered()
+	pack_delete_dialog.get_cancel().grab_focus()
+
+func confirm_pack_result_delete():
+	var pending = pack_pending_delete
+	pack_pending_delete = {}
+	if pending.empty() or pending["world"] != Global.World:
+		return
+	var plan = get_pack_delete_plan(pending["results"])
+	if plan.empty() or plan["levels"].empty() or plan["ids"] != pending["ids"] or plan["attached_ids"] != pending["attached_ids"]:
+		set_pack_status(pack_text["delete_changed"])
+		return
+
+	pack_delete_in_progress = true
+	clear_all_pack_visual_state()
+	var world = Global.World
+	var original_level = world.CurrentLevelId
+	var original_tool = Global.Editor.ActiveToolName
+	var tree = tool_panel.Align.get_tree()
+	Global.Editor.Toolset.Quickswitch("SelectTool")
+	var select_tool = Global.Editor.Tools["SelectTool"]
+	for level_index in plan["levels"]:
+		# Native undo records use the active level when they capture a deletion.
+		if world.CurrentLevelId != level_index:
+			world.SetLevel(level_index, false)
+		# Record attached portals separately while the parent wall still exists.
+		if plan["wall_portals"].has(level_index):
+			delete_selected_pack_nodes(select_tool, plan["wall_portals"][level_index])
+			yield(tree, "idle_frame")
+			yield(tree, "idle_frame")
+		delete_selected_pack_nodes(select_tool, plan["levels"][level_index])
+		# Object cleanup uses the active level's search table at the end of the frame.
+		yield(tree, "idle_frame")
+		yield(tree, "idle_frame")
+	if world.CurrentLevelId != original_level:
+		world.SetLevel(original_level, false)
+	if original_tool != "SelectTool":
+		Global.Editor.Toolset.Quickswitch(original_tool)
+	pack_delete_in_progress = false
+
+	var deleted = 0
+	for node in plan["nodes"]:
+		if not is_instance_valid(node) or node.is_queued_for_deletion():
+			deleted += 1
+	refresh_pack_results_after_delete()
+	if deleted == pending["ids"].size():
+		set_pack_status(pack_text["delete_done"] % deleted)
+	else:
+		set_pack_status(pack_text["delete_partial"] % [deleted, pending["ids"].size()])
+
+func delete_selected_pack_nodes(select_tool, nodes: Array):
+	for node in nodes:
+		# SelectThing otherwise also selects unrelated members of the prefab.
+		var groups = node.get_groups()
+		for group in groups:
+			node.remove_from_group(group)
+		select_tool.SelectThing(node, true)
+		for group in groups:
+			node.add_to_group(group)
+	if select_tool.Selected.size() == nodes.size() and select_tool.AreDeletable:
+		select_tool.Delete()
+	select_tool.ClearTransformSelection()
+
+func refresh_pack_results_after_delete():
+	var remaining_rows = []
+	for row in pack_result_rows:
+		var remaining = []
+		for entry in row["group"]:
+			var node = entry["node"]
+			if is_instance_valid(node) and not node.is_queued_for_deletion():
+				remaining.append(entry)
+		if not remaining.empty():
+			row["group"] = remaining
+			remaining_rows.append(row)
+	pack_result_rows = remaining_rows
+	rebuild_pack_result_list(pack_result_filter.text)
 
 func set_pack_scope(index: int):
 	pack_scope_all_levels = index == 1
@@ -2274,9 +2612,9 @@ func compare_packs():
 				"to_is_colourable": get_node_colourable_state(entry["node"], entry["type"]),
 				"scale_multiplier": 1.0
 			})
-			var match_label = "MATCH (hash)" if matched_by_hash else "MATCH"
+			var match_label = "MATCH (hash)   " if matched_by_hash else "MATCH   "
 			add_pack_result_entry(
-				"%s   [%s] x%d  %s" % [match_label, entry["type"], group.size(), entry["relative_path"]],
+				match_label,
 				target_path,
 				group
 			)
@@ -2290,11 +2628,12 @@ func compare_packs():
 				elif missing_entry["level"] == Global.World.GetCurrentLevel():
 					highlight_pack_node(missing_entry["node"])
 			add_pack_result_entry(
-				"MISSING [%s] x%d  %s" % [entry["type"], group.size(), entry["relative_path"]],
+				"MISSING ",
 				target_path,
 				group
 			)
 
+	rebuild_pack_result_list(pack_result_filter.text)
 	var scope_text = "all levels" if pack_scope_all_levels else "current level"
 	set_pack_status("%s -> %s: %d unique matches (%d by hash), %d missing. %d map instances checked (%s)." % [pack_from, pack_to, matched_count, hash_match_count, missing_count, entries.size(), scope_text])
 
@@ -2876,24 +3215,34 @@ func make_swap_assets_ui():
 	pack_action_hbox.add_child(pack_execute_button)
 	tool_panel.Align.add_child(pack_action_hbox)
 
+	pack_result_filter = LineEdit.new()
+	pack_result_filter.placeholder_text = pack_text["filter_placeholder"]
+	pack_result_filter.clear_button_enabled = true
+	pack_result_filter.connect("text_changed", self, "on_pack_result_filter_changed")
+	tool_panel.Align.add_child(pack_result_filter)
+
+	pack_result_filter_status = Label.new()
+	pack_result_filter_status.hide()
+	tool_panel.Align.add_child(pack_result_filter_status)
+
 	pack_status_label = Label.new()
 	pack_status_label.text = "No PackID scan performed."
 	pack_status_label.autowrap = true
 	tool_panel.Align.add_child(pack_status_label)
 
 	pack_result_list = ItemList.new()
-	pack_result_list.select_mode = ItemList.SELECT_SINGLE
+	pack_result_list.select_mode = ItemList.SELECT_MULTI
 	pack_result_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	pack_result_list.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	pack_result_list.rect_min_size = Vector2(0, 100)
-	pack_result_list.hint_tooltip = "Single-click to focus the next instance of this asset on the current level. Repeated clicks cycle through stacked instances. Double-click to switch to the Select Tool and select all matching instances on the current level."
-	# item_clicked is used instead of item_selected because Dungeondraft's
-	# Godot 3 ItemList can keep the same row selected; item_selected therefore
-	# does not reliably fire for every repeated click. We need every click so a
-	# row can cycle through multiple instances of the same asset.
-	pack_result_list.connect("item_selected", self, "on_pack_result_item_selected")
-	# item_activated is reserved for double-click and enters the real Select Tool
-	# selection mode.
+	pack_result_list.hint_tooltip = pack_text["selection_tooltip"]
+	var selected_style = StyleBoxFlat.new()
+	selected_style.bg_color = Color("#225387")
+	pack_result_list.add_stylebox_override("selected", selected_style)
+	pack_result_list.add_stylebox_override("selected_focus", selected_style)
+	pack_result_list.add_color_override("font_color_selected", Color.white)
+	pack_result_list.connect("gui_input", self, "on_pack_result_input")
+	pack_result_list.connect("multi_selected", self, "on_pack_result_multi_selected")
 	pack_result_list.connect("item_activated", self, "activate_pack_result_entry")
 	tool_panel.Align.add_child(pack_result_list)
 
@@ -2903,7 +3252,7 @@ func make_swap_assets_ui():
 	var pack_add_swap_button = Button.new()
 	pack_add_swap_button.text = "Add Swap"
 	pack_add_swap_button.icon = safe_load_texture(Global.Root + "icons/plus-diamond.png")
-	pack_add_swap_button.hint_tooltip = "Add the selected result entry to the current Swap List, if its asset type matches the selected Swap List type."
+	pack_add_swap_button.hint_tooltip = pack_text["swap_tooltip"]
 	pack_add_swap_button.connect("pressed", self, "add_pack_swap_entry")
 	pack_swap_action_hbox.add_child(pack_add_swap_button)
 
@@ -2913,7 +3262,44 @@ func make_swap_assets_ui():
 	pack_add_all_swap_button.hint_tooltip = "Add all displayed results of the currently selected Swap List asset type."
 	pack_add_all_swap_button.connect("pressed", self, "add_all_pack_results_to_swap")
 	pack_swap_action_hbox.add_child(pack_add_all_swap_button)
+
+	var pack_delete_button = Button.new()
+	pack_delete_button.icon = safe_load_texture(Global.Root + "icons/trash_icon.png")
+	pack_delete_button.hint_tooltip = pack_text["delete_tooltip"]
+	pack_delete_button.connect("pressed", self, "request_pack_result_delete")
+	pack_swap_action_hbox.add_child(pack_delete_button)
 	tool_panel.Align.add_child(pack_swap_action_hbox)
+
+	var move_button = Button.new()
+	move_button.text = pack_text["move_button"]
+	move_button.hint_tooltip = pack_text["move_tooltip"]
+	move_button.connect("pressed", self, "request_pack_result_move")
+	tool_panel.Align.add_child(move_button)
+
+	pack_move_dialog = ConfirmationDialog.new()
+	pack_move_dialog.window_title = pack_text["move_title"]
+	pack_move_dialog.get_ok().text = pack_text["move_ok"]
+	pack_move_dialog.get_cancel().text = pack_text["delete_cancel"]
+	pack_move_dialog.popup_exclusive = true
+	pack_move_dialog.connect("confirmed", self, "confirm_pack_result_move")
+	var move_content = VBoxContainer.new()
+	pack_move_summary = Label.new()
+	pack_move_summary.autowrap = true
+	pack_move_summary.rect_min_size.x = 340
+	move_content.add_child(pack_move_summary)
+	pack_move_destination = OptionButton.new()
+	pack_move_destination.hint_tooltip = pack_text["move_destination"]
+	move_content.add_child(pack_move_destination)
+	pack_move_dialog.add_child(move_content)
+	tool_panel.Align.add_child(pack_move_dialog)
+
+	pack_delete_dialog = ConfirmationDialog.new()
+	pack_delete_dialog.window_title = pack_text["delete_title"]
+	pack_delete_dialog.get_ok().text = pack_text["delete_ok"]
+	pack_delete_dialog.get_cancel().text = pack_text["delete_cancel"]
+	pack_delete_dialog.popup_exclusive = true
+	pack_delete_dialog.connect("confirmed", self, "confirm_pack_result_delete")
+	tool_panel.Align.add_child(pack_delete_dialog)
 
 
 	# Make the button for implementing the asset swap
@@ -3151,7 +3537,7 @@ func on_tool_launched(tool_type):
 		# At this point a map is normally available.
 		# Reload only if the World is ready.
 		# --------------------------------------------------------
-		if tool_type == "AssetPackSwitcher":
+		if tool_type == "AssetPackSwitcher" and not pack_delete_in_progress:
 			call_deferred(
 				"safe_reload_pack_id_dropdown"
 			)
@@ -3215,9 +3601,18 @@ func register_update_checker() -> void:
 		.build())
 
 # Main Script
+func load_pack_text():
+	var language = TranslationServer.get_locale().split("_")[0].to_lower()
+	for locale in ["en", language] if language != "en" else ["en"]:
+		var strings = ConfigFile.new()
+		if strings.load(Global.Root.plus_file("languages/" + locale + ".cfg")) == OK:
+			for key in strings.get_section_keys("results"):
+				pack_text[key] = strings.get_value("results", key)
+
 func start() -> void:
 	register_update_checker()
 	outputlog("Asset Pack Switcher Mod Has been loaded.")
+	load_pack_text()
 
 	var category = "Effects"
 	var id = "AssetPackSwitcher"
@@ -3287,7 +3682,7 @@ func start() -> void:
 	# -------------------------------------------------------------------------
 
 	var PresetsDropdown = ResourceLoader.load(
-		Global.Root + "PresetsDropdown.gd",
+		Global.Root + "library/PresetsDropdown.gd",
 		"GDScript",
 		true
 	)
@@ -3512,6 +3907,77 @@ func initialize_pack_ui() -> void:
 ##
 #########################################################################################################
 
+class PackObjectMove extends Reference:
+	var world
+	var editor
+	var source
+	var destination
+	var mod
+	var objects = []
+
+	func undo():
+		restore(source, destination, "source_index")
+
+	func redo():
+		restore(destination, source, "destination_index")
+
+	func restore(target, origin, index_key: String):
+		var moved = move(origin, target, index_key)
+		var tool = mod.get_ref()
+		if tool == null:
+			return
+		if moved:
+			tool.call_deferred("inspect_pack")
+		else:
+			tool.set_pack_status(tool.pack_text["move_failed"])
+
+	func move(origin, target, index_key: String) -> bool:
+		if not is_instance_valid(origin) or not is_instance_valid(target):
+			return false
+		var originals = []
+		for entry in objects:
+			var node = world.GetNodeByID(entry["id"])
+			if not is_instance_valid(node) or node.get_parent() != origin.Objects or node.is_queued_for_deletion():
+				return false
+			originals.append(node)
+
+		var staged = []
+		for node in originals:
+			# Use the host's object serializer to retain position, layer, tint and flags.
+			# CreateObject + Load keep the global usage count unchanged.
+			var replacement = target.Objects.CreateObject(0)
+			replacement.Load(node.Save(true))
+			staged.append(replacement)
+			if replacement.Texture == null:
+				for temporary in staged:
+					if temporary.has_meta("node_id"):
+						world.RemoveNodeID(temporary.get_meta("node_id"))
+					temporary.free()
+				return false
+
+		if editor.ActiveToolName == "SelectTool":
+			editor.Tools["SelectTool"].ClearTransformSelection()
+
+		# Prop cleanup removes its search entry from the active level.
+		var old_level = world.CurrentLevelId
+		var origin_index = world.levels.find(origin)
+		if origin_index != old_level:
+			world.SetLevel(origin_index, false)
+		for index in range(objects.size()):
+			var original = originals[index]
+			var replacement = staged[index]
+			var id = objects[index]["id"]
+			world.RemoveNodeID(id)
+			original.free()
+			world.RemoveNodeID(replacement.get_meta("node_id"))
+			world.AssignSpecificNodeID(replacement, id)
+			target.Objects.move_child(replacement, min(objects[index][index_key], target.Objects.get_child_count() - 1))
+			target.Objects.AddToSearchTable(replacement, false)
+		if origin_index != old_level:
+			world.SetLevel(old_level, false)
+		return true
+
+
 class SwapController extends HBoxContainer:
 	var from_texturerect = null
 	var to_texturerect = null
@@ -3633,13 +4099,13 @@ class SwapController extends HBoxContainer:
 
 	# Function to set values from a config definition
 	func set_from_config(definition: Dictionary):
-		if definition.has("from_texture_path"):
+		if definition.get("from_texture_path", "") != "":
 			if definition.has("from_is_colourable"):
 				set_new_texture(from_texturerect, definition["from_texture_path"], definition["from_is_colourable"])
 			else:
 				set_new_texture(from_texturerect, definition["from_texture_path"])
 		
-		if definition.has("to_texture_path"):
+		if definition.get("to_texture_path", "") != "":
 			if definition.has("to_is_colourable"):
 				set_new_texture(to_texturerect, definition["to_texture_path"], definition["to_is_colourable"])
 			else:

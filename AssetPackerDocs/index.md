@@ -37,7 +37,15 @@ The button "Execute generated replacements" will do the replace.
 
 It is highly recommendet to use "Find&Highlight" to get a feel what will happen.
 
-The button "Add swap" will add a single item to the swap list (which is uchides mod) and the button "Add all to swap" will add all assets in the list to the swap list.   
+Selected rows are shown in blue. Ctrl-click to add or remove a row. Shift-click selects the range from the last clicked row. Shift-click a selected endpoint to deselect that range.
+
+**Add Swap** adds the selected results that match the current Swap List asset type. **Add all to Swap** adds all displayed results of that type.
+
+Type part of an asset name in the field below **Execute Generated Replacements** to filter the result list as you type. Matching ignores case, and clearing the field restores the full list.
+
+Click the trash icon beside **Add all to Swap** to delete every placed instance of the selected assets, including instances on other levels. The confirmation shows the number of selected assets, instances, and affected levels. Terrain palette slots cannot be deleted with this button.
+
+**Move to level** transfers matching instances of the selected object assets from your current level to an existing destination level. The objects keep their positions and draw-layer values. Select all members of a prefab to move it together. Use Undo or Redo to reverse or repeat the transfer.
 
 Double entries will be removed.   
 
